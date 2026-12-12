@@ -1,25 +1,95 @@
 name: Build APK
+
 on:
   workflow_dispatch:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
+
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
+
       - name: Accept SDK licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.9
+
       - name: Build debug APK
         run: gradle :app:assembleDebug --no-daemon
+
+      - name: Prepare APK filename
+        id: pkg
+        run: |
+          VER=$(sed -n "s/.*versionName '\([^']*\)'.*/\1/p" app/build.gradle | head -n1)
+          SHORT_SHA="${GITHUB_SHA::7}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            APK_NAME="LoopLooks-${GITHUB_REF_NAME}.apk"
+            TAG="${GITHUB_REF_NAME}"
+            TITLE="LoopLooks ${GITHUB_REF_NAME}"
+            PRERELEASE=""
+          else
+            APK_NAME="LoopLooks-v${VER}-${SHORT_SHA}.apk"
+            TAG="latest"
+            TITLE="LoopLooks Latest (v${VER} · ${SHORT_SHA})"
+            PRERELEASE="--prerelease"
+          fi
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/${APK_NAME}"
+          echo "apk_path=dist/${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "title=${TITLE}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: RoundBattery-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: LoopLooks-APK
+          path: ${{ steps.pkg.outputs.apk_path }}
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.pkg.outputs.tag }}"
+          TITLE="${{ steps.pkg.outputs.title }}"
+          APK_PATH="${{ steps.pkg.outputs.apk_path }}"
+          PRERELEASE="${{ steps.pkg.outputs.prerelease }}"
+
+          NOTES=$(printf '### Recent changes\n%s\n\n- Commit: `%s`\n- Requires LSPosed with `libxposed` API 101+ (v2.2+)\n' \
+            "$(git log -n 5 --pretty=format:'- %s (`%h`)')" "${GITHUB_SHA::7}")
+
+          if [[ "$TAG" == "latest" ]]; then
+            git tag -f "$TAG" "${GITHUB_SHA}"
+            git push -f origin "refs/tags/${TAG}"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              for asset in $(gh release view "$TAG" --json assets --jq '.assets[].name'); do
+                gh release delete-asset "$TAG" "$asset" -y || true
+              done
+              gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
+              gh release upload "$TAG" "$APK_PATH" --clobber
+            else
+              gh release create "$TAG" "$APK_PATH" --title "$TITLE" --notes "$NOTES" $PRERELEASE
+            fi
+          else
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
+              gh release upload "$TAG" "$APK_PATH" --clobber
+            else
+              gh release create "$TAG" "$APK_PATH" --title "$TITLE" --notes "$NOTES"
+            fi
+          fi
