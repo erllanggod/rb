@@ -7,11 +7,13 @@ import android.content.res.XModuleResources;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.util.Base64;
 
 import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -21,15 +23,22 @@ import de.robv.android.xposed.XposedHelpers;
 
 /**
  * Hooks HyperOS MiuiGxzwFrameAnimation.decodeBitmap(res, useRawStream) to replace:
- *  - FOD lockscreen / AOD / biometric icons (scaled to match exact stock HyperOS dimensions)
- *  - FOD recognizing unlock animation frames (Creeper 24-frame series, scaled slightly smaller to fit cleanly)
+ *  - FOD lockscreen / AOD / biometric icons (sized flush to MiuiGxzwUtils.GXZW_ICON_WIDTH/HEIGHT)
+ *  - FOD recognizing unlock animation frames (Creeper 24-frame series, scaled to fill the anim window cleanly)
  */
 final class FingerprintHook {
 
     private static final String FRAME_ANIM_CLASS = "com.miui.keyguard.biometrics.fod.MiuiGxzwFrameAnimation";
+    private static final String GXZW_UTILS_CLASS = "com.miui.keyguard.biometrics.fod.MiuiGxzwUtils";
     private static final int CREEPER_FRAME_COUNT = 24;
-    /** Raw Creeper frames are 804x488; scaling by 0.78f (627x381) avoids clipping after GXZW_ANIM_SCALE. */
-    private static final float CREEPER_SCALE = 0.78f;
+    /** Extra 1px per side over GXZW_ICON_WIDTH/HEIGHT so outer ring sits flush on the LHBM light circle. */
+    private static final int ICON_FLUSH_PAD_PX = 2;
+    /**
+     * Raw Creeper frames are 804x488 with ~13-15% transparent side padding.
+     * 1.15f (925x561 -> 1096x665 after GXZW_ANIM_SCALE) fills ~95% of the GXZW_ANIM window
+     * with visible smoke puffs (~780-810px wide on onyx) while keeping all frames unclipped.
+     */
+    private static final float CREEPER_SCALE = 1.15f;
 
     private static final int TAG_OTHER = -1;
     private static final int TAG_ICON_NORMAL = -2;
@@ -59,9 +68,16 @@ final class FingerprintHook {
     private static volatile int modFpAodId;
     private static volatile int[] modCreeperIds;
 
+    private static volatile Field fIconWidth;
+    private static volatile Field fIconHeight;
+    private static volatile Field fAnimScale;
+    private static volatile Field fScreenWidthPx;
+    private static volatile Method mCalcIconSize;
+
     private FingerprintHook() {}
 
     static void init(ClassLoader cl) {
+        initGxzwUtilsReflection(cl);
         Class<?> cls = XposedHelpers.findClass(FRAME_ANIM_CLASS, cl);
         int hooked = 0;
         for (Method m : cls.getDeclaredMethods()) {
@@ -134,18 +150,84 @@ final class FingerprintHook {
         boolean isBio = tag == TAG_ICON_BIO_GREY || tag == TAG_ICON_BIO_NORMAL;
         if (isBio && !MainHook.fpBiometric()) return;
 
-        // Match stock HyperOS icon size: use finger_circle_image_normal for normal/light/AOD
-        // (stock AOD PNG has transparent padding around the same visible ring diameter),
-        // and use the requested resource's own dimensions for biometric icons.
+        // Match the actual optical/LHBM sensor light circle (MiuiGxzwUtils.GXZW_ICON_WIDTH/HEIGHT),
+        // compensating for GXZW_ANIM_SCALE when HyperOS decodes the background icon with useRawStream=true.
         int sizeRefId = isBio ? resId : getStockNormalResId(sysRes, resId);
-        int[] target = getStockIconSize(sysRes, sizeRefId, useRawStream);
+        int[] target = getTargetIconSize(ctx, sysRes, sizeRefId, useRawStream);
 
         Bitmap raw = loadCustomIconRaw(ctx, fpIcon, tag);
         if (raw == null) return;
-        Bitmap fitted = fitToSize(raw, target[0], target[1]);
+        Bitmap fitted = fitVisibleContentToSize(raw, target[0], target[1]);
         if (fitted != null && !fitted.isRecycled()) {
             param.setResult(fitted);
         }
+    }
+
+    private static void initGxzwUtilsReflection(ClassLoader cl) {
+        try {
+            Class<?> utils = XposedHelpers.findClassIfExists(GXZW_UTILS_CLASS, cl);
+            if (utils == null) return;
+            fIconWidth = findStaticField(utils, "GXZW_ICON_WIDTH");
+            fIconHeight = findStaticField(utils, "GXZW_ICON_HEIGHT");
+            fAnimScale = findStaticField(utils, "GXZW_ANIM_SCALE");
+            fScreenWidthPx = findStaticField(utils, "SCREEN_WIDTH_PX");
+            try {
+                Method m = utils.getDeclaredMethod("caculateGxzwIconSize", Context.class);
+                m.setAccessible(true);
+                mCalcIconSize = m;
+            } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
+    }
+
+    private static Field findStaticField(Class<?> cls, String name) {
+        try {
+            Field f = cls.getDeclaredField(name);
+            f.setAccessible(true);
+            return f;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static int getGxzwInt(Field f) {
+        if (f == null) return 0;
+        try {
+            return f.getInt(null);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static float getGxzwAnimScale() {
+        Field f = fAnimScale;
+        if (f != null) {
+            try {
+                float s = f.getFloat(null);
+                if (s > 0.1f) return s;
+            } catch (Throwable ignored) {}
+        }
+        return 1.0f;
+    }
+
+    private static int[] getTargetIconSize(Context ctx, Resources sysRes, int fallbackResId, boolean useRawStream) {
+        if (fScreenWidthPx != null && getGxzwInt(fScreenWidthPx) <= 0 && mCalcIconSize != null && ctx != null) {
+            try {
+                mCalcIconSize.invoke(null, ctx);
+            } catch (Throwable ignored) {}
+        }
+        int w = getGxzwInt(fIconWidth);
+        int h = getGxzwInt(fIconHeight);
+        if (w > 0 && h > 0) {
+            int desiredW = w + ICON_FLUSH_PAD_PX;
+            int desiredH = h + ICON_FLUSH_PAD_PX;
+            if (useRawStream) {
+                float animScale = getGxzwAnimScale();
+                desiredW = Math.max(1, Math.round(desiredW / animScale));
+                desiredH = Math.max(1, Math.round(desiredH / animScale));
+            }
+            return new int[]{desiredW, desiredH};
+        }
+        return getStockIconSize(sysRes, fallbackResId, useRawStream);
     }
 
     private static Context resolveContext(Object frameAnim) {
@@ -283,6 +365,7 @@ final class FingerprintHook {
                 byte[] bytes = Base64.decode(b64, Base64.NO_WRAP);
                 BitmapFactory.Options opts = new BitmapFactory.Options();
                 opts.inScaled = false;
+                opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
                 return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
             } catch (Throwable t) {
                 XposedBridge.log("RoundBattery: decode imported fp failed: " + t);
@@ -307,6 +390,7 @@ final class FingerprintHook {
         if (id == 0) return null;
         BitmapFactory.Options opts = new BitmapFactory.Options();
         opts.inScaled = false;
+        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
         return BitmapFactory.decodeResource(r, id, opts);
     }
 
@@ -333,6 +417,79 @@ final class FingerprintHook {
         int sw = Math.max(1, Math.round(src.getWidth() * CREEPER_SCALE));
         int sh = Math.max(1, Math.round(src.getHeight() * CREEPER_SCALE));
         return fitToSize(src, sw, sh);
+    }
+
+    private static Bitmap fitVisibleContentToSize(Bitmap src, int targetW, int targetH) {
+        if (src == null || src.isRecycled()) return null;
+        if (targetW <= 0 || targetH <= 0) {
+            if (src.isMutable()) return src;
+            Bitmap copy = src.copy(Bitmap.Config.ARGB_8888, true);
+            src.recycle();
+            return copy;
+        }
+        int srcW = src.getWidth();
+        int srcH = src.getHeight();
+        if (srcW <= 0 || srcH <= 0) return fitToSize(src, targetW, targetH);
+
+        int[] pixels = new int[srcW * srcH];
+        src.getPixels(pixels, 0, srcW, 0, 0, srcW, srcH);
+
+        int sMinX = srcW, sMinY = srcH, sMaxX = -1, sMaxY = -1;
+        int aMinX = srcW, aMinY = srcH, aMaxX = -1, aMaxY = -1;
+        for (int y = 0; y < srcH; y++) {
+            int row = y * srcW;
+            for (int x = 0; x < srcW; x++) {
+                int alpha = (pixels[row + x] >>> 24) & 0xFF;
+                if (alpha >= 8) {
+                    if (x < aMinX) aMinX = x;
+                    if (y < aMinY) aMinY = y;
+                    if (x > aMaxX) aMaxX = x;
+                    if (y > aMaxY) aMaxY = y;
+                    if (alpha >= 64) {
+                        if (x < sMinX) sMinX = x;
+                        if (y < sMinY) sMinY = y;
+                        if (x > sMaxX) sMaxX = x;
+                        if (y > sMaxY) sMaxY = y;
+                    }
+                }
+            }
+        }
+
+        if (sMaxX < sMinX || sMaxY < sMinY) {
+            sMinX = aMinX;
+            sMinY = aMinY;
+            sMaxX = aMaxX;
+            sMaxY = aMaxY;
+        }
+        if (sMaxX < sMinX || sMaxY < sMinY) {
+            return fitToSize(src, targetW, targetH);
+        }
+
+        float solidW = (sMaxX - sMinX) + 1;
+        float solidH = (sMaxY - sMinY) + 1;
+        float cx = (sMinX + sMaxX + 1) * 0.5f;
+        float cy = (sMinY + sMaxY + 1) * 0.5f;
+        float scale = Math.min(targetW / solidW, targetH / solidH);
+
+        float halfW = Math.max(cx - aMinX, (aMaxX + 1) - cx);
+        float halfH = Math.max(cy - aMinY, (aMaxY + 1) - cy);
+        int maxCanvasW = Math.max(targetW * 2, 256);
+        int maxCanvasH = Math.max(targetH * 2, 256);
+        int outW = Math.min(maxCanvasW, Math.max(targetW, (int) Math.ceil(halfW * 2f * scale) + 2));
+        int outH = Math.min(maxCanvasH, Math.max(targetH, (int) Math.ceil(halfH * 2f * scale) + 2));
+        if ((outW & 1) != 0) outW++;
+        if ((outH & 1) != 0) outH++;
+
+        Bitmap out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(out);
+        Matrix m = new Matrix();
+        m.postTranslate(-cx, -cy);
+        m.postScale(scale, scale);
+        m.postTranslate(outW * 0.5f, outH * 0.5f);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        canvas.drawBitmap(src, m, paint);
+        src.recycle();
+        return out;
     }
 
     private static Bitmap fitToSize(Bitmap src, int targetW, int targetH) {

@@ -493,7 +493,7 @@ public class MainActivity extends Activity {
         fodAnimView = new ImageView(this);
         fodAnimView.setScaleType(ImageView.ScaleType.FIT_CENTER);
         fodAnimView.setVisibility(View.INVISIBLE);
-        fodBox.addView(fodAnimView, new FrameLayout.LayoutParams(dp(138), dp(138), Gravity.CENTER));
+        fodBox.addView(fodAnimView, new FrameLayout.LayoutParams(dp(236), dp(144), Gravity.CENTER));
 
         fodIconView = new ImageView(this);
         fodIconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
