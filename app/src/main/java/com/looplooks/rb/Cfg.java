@@ -14,6 +14,11 @@ public final class Cfg {
     public static final String K_ICON = "icon_style";         // int: 0 = ring, 1 = default (stock) icon
     public static final String K_PCT_LEFT = "percent_left";   // boolean: percent text on the left of the icon
     public static final String K_MONO = "mono_notif";         // boolean: monochrome status bar notification icons
+    public static final String K_FP_ICON = "fp_icon";         // "default" | "custom_rings" | "imported"
+    public static final String K_FP_IMPORT_DATA = "fp_import_data"; // base64 PNG of imported icon
+    public static final String K_FP_IMPORT_NAME = "fp_import_name"; // display name of imported icon
+    public static final String K_FP_ANIM = "fp_anim";         // "default" | "creeper"
+    public static final String K_FP_BIOMETRIC = "fp_biometric"; // boolean: replace icon in biometric prompts
 
     public static final int D_SIZE = 135;
     public static final int D_STROKE = 20;
@@ -24,6 +29,9 @@ public final class Cfg {
     public static final int D_ICON = 0;
     public static final boolean D_PCT_LEFT = false;
     public static final boolean D_MONO = false;
+    public static final String D_FP_ICON = "default";
+    public static final String D_FP_ANIM = "default";
+    public static final boolean D_FP_BIOMETRIC = false;
 
     private Cfg() {}
 }

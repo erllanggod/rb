@@ -10,6 +10,9 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.DashPathEffect;
@@ -20,9 +23,14 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.OpenableColumns;
+import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -40,6 +48,8 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -58,6 +68,30 @@ public class MainActivity extends Activity {
     private View scrim;
     private IconSegment iconSeg;
 
+    private static final int REQ_PICK_FP = 1001;
+    private static final int[] CREEPER_PREVIEW_FRAMES = {
+            R.drawable.fp_anim_creeper_1, R.drawable.fp_anim_creeper_2, R.drawable.fp_anim_creeper_3,
+            R.drawable.fp_anim_creeper_4, R.drawable.fp_anim_creeper_5, R.drawable.fp_anim_creeper_6,
+            R.drawable.fp_anim_creeper_7, R.drawable.fp_anim_creeper_8, R.drawable.fp_anim_creeper_9,
+            R.drawable.fp_anim_creeper_10, R.drawable.fp_anim_creeper_11, R.drawable.fp_anim_creeper_12,
+            R.drawable.fp_anim_creeper_13, R.drawable.fp_anim_creeper_14, R.drawable.fp_anim_creeper_15,
+            R.drawable.fp_anim_creeper_16, R.drawable.fp_anim_creeper_17, R.drawable.fp_anim_creeper_18,
+            R.drawable.fp_anim_creeper_19, R.drawable.fp_anim_creeper_20, R.drawable.fp_anim_creeper_21,
+            R.drawable.fp_anim_creeper_22, R.drawable.fp_anim_creeper_23, R.drawable.fp_anim_creeper_24
+    };
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final List<PickRow> fpIconRows = new ArrayList<>();
+    private final List<PickRow> fpAnimRows = new ArrayList<>();
+    private String fpIconSel = Cfg.D_FP_ICON;
+    private String fpAnimSel = Cfg.D_FP_ANIM;
+    private int fodMode = 0; // 0 = Normal, 1 = Light, 2 = AOD
+    private Bitmap importedFpBmp;
+    private FrameLayout fodBox;
+    private ImageView fodIconView, fodAnimView;
+    private View importedDivider;
+    private PickRow importedRow;
+    private Runnable creeperTick;
+
     private int col(int id) { return getColor(id); }
     private int dp(float v) { return Math.round(v * dens); }
     private float spx(float v) {
@@ -68,6 +102,12 @@ public class MainActivity extends Activity {
         GradientDrawable g = new GradientDrawable();
         g.setColor(color);
         g.setCornerRadius(dp(radiusDp));
+        return g;
+    }
+
+    private GradientDrawable roundBorder(int color, int strokeColor, float radiusDp, float strokeDp) {
+        GradientDrawable g = round(color, radiusDp);
+        g.setStroke(Math.max(1, dp(strokeDp)), strokeColor);
         return g;
     }
 
@@ -216,6 +256,8 @@ public class MainActivity extends Activity {
             ringWrap.setDim(i == 1, true);
             dimRow(roundRow, i == 1, true);
         };
+
+        buildFingerprintSection(root);
 
         TextView apply = text("Apply and restart System UI", 15, col(R.color.on_accent));
         apply.setTypeface(Typeface.DEFAULT_BOLD);
@@ -413,6 +455,513 @@ public class MainActivity extends Activity {
         iconSeg.setIndex(Cfg.D_ICON, true);
         // Switches write their own prefs through the listener.
         for (Object[] s : switches) ((M3Switch) s[0]).setChecked((Boolean) s[1], true);
+        selectFpIcon(Cfg.D_FP_ICON);
+        selectFpAnim(Cfg.D_FP_ANIM);
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopCreeperPreview();
+        super.onDestroy();
+    }
+
+    private void buildFingerprintSection(LinearLayout root) {
+        fpIconSel = sp.getString(Cfg.K_FP_ICON, Cfg.D_FP_ICON);
+        fpAnimSel = sp.getString(Cfg.K_FP_ANIM, Cfg.D_FP_ANIM);
+        String impData = sp.getString(Cfg.K_FP_IMPORT_DATA, "");
+        if (impData != null && !impData.isEmpty()) {
+            importedFpBmp = decodeBase64Bitmap(impData);
+        }
+        if ("imported".equals(fpIconSel) && importedFpBmp == null) {
+            fpIconSel = Cfg.D_FP_ICON;
+        }
+
+        // ---- Fingerprint preview ----
+        groupLabel(root, "Fingerprint preview");
+        LinearLayout prevCard = card();
+        LinearLayout prevWrap = new LinearLayout(this);
+        prevWrap.setOrientation(LinearLayout.VERTICAL);
+        prevWrap.setPadding(dp(12), dp(12), dp(12), dp(12));
+
+        fodBox = new FrameLayout(this);
+        fodBox.setClipToOutline(true);
+        fodBox.setClickable(true);
+        fodBox.setOnClickListener(v -> {
+            if ("creeper".equals(fpAnimSel)) playCreeperPreview();
+        });
+
+        fodAnimView = new ImageView(this);
+        fodAnimView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        fodAnimView.setVisibility(View.INVISIBLE);
+        fodBox.addView(fodAnimView, new FrameLayout.LayoutParams(dp(138), dp(138), Gravity.CENTER));
+
+        fodIconView = new ImageView(this);
+        fodIconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        fodBox.addView(fodIconView, new FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER));
+
+        LinearLayout.LayoutParams fblp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(148));
+        fblp.bottomMargin = dp(10);
+        prevWrap.addView(fodBox, fblp);
+
+        FodModeSegment modeSeg = new FodModeSegment(this, fodMode);
+        modeSeg.listener = idx -> {
+            fodMode = idx;
+            updateFodPreview();
+        };
+        prevWrap.addView(modeSeg, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
+        prevCard.addView(prevWrap);
+        root.addView(prevCard);
+
+        // ---- Fingerprint icon ----
+        groupLabel(root, "Fingerprint icon");
+        LinearLayout fpCard = card();
+        fpCard.setClipToOutline(true);
+
+        PickRow fpDef = addPickRow(fpCard, "default", "Default", false, false, null,
+                () -> selectFpIcon("default"));
+        fpDef.thumbImg.setImageDrawable(icon(R.drawable.ic_fp_default, 0xFFE6E7EC));
+        fpIconRows.add(fpDef);
+
+        PickRow fpCustom = addPickRow(fpCard, "custom_rings", "Custom Rings", true, false, null,
+                () -> selectFpIcon("custom_rings"));
+        fpCustom.thumbImg.setImageResource(R.drawable.fp_custom_normal);
+        fpIconRows.add(fpCustom);
+
+        importedDivider = new View(this);
+        importedDivider.setBackgroundColor(col(R.color.divider));
+        fpCard.addView(importedDivider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+
+        String impName = sp.getString(Cfg.K_FP_IMPORT_NAME, "Imported icon");
+        importedRow = addPickRow(fpCard, "imported",
+                (impName != null && !impName.isEmpty()) ? impName : "Imported icon",
+                false, false, v -> clearImportedFp(), () -> selectFpIcon("imported"));
+        if (importedFpBmp != null) importedRow.thumbImg.setImageBitmap(importedFpBmp);
+        fpIconRows.add(importedRow);
+
+        divider(fpCard);
+        addImportRow(fpCard);
+        root.addView(fpCard);
+
+        // ---- Animation ----
+        groupLabel(root, "Animation");
+        LinearLayout animCard = card();
+        animCard.setClipToOutline(true);
+
+        PickRow animDef = addPickRow(animCard, "default", "Default", false, false, null,
+                () -> selectFpAnim("default"));
+        animDef.thumbImg.setImageDrawable(icon(R.drawable.ic_fp_anim_default, 0xFFE6E7EC));
+        fpAnimRows.add(animDef);
+
+        PickRow animCreeper = addPickRow(animCard, "creeper", "Creeper", true, true, null, () -> {
+            selectFpAnim("creeper");
+            playCreeperPreview();
+        });
+        animCreeper.thumbImg.setImageResource(R.drawable.ic_fp_anim_creeper);
+        fpAnimRows.add(animCreeper);
+        root.addView(animCard);
+
+        // ---- Fingerprint options ----
+        groupLabel(root, "Fingerprint options");
+        LinearLayout fpOptCard = card();
+        optionRow(fpOptCard, R.drawable.ic_opt_biometric, "Replace icon in biometric", null,
+                sp.getBoolean(Cfg.K_FP_BIOMETRIC, Cfg.D_FP_BIOMETRIC), Cfg.D_FP_BIOMETRIC, false,
+                on -> sp.edit().putBoolean(Cfg.K_FP_BIOMETRIC, on).apply());
+        root.addView(fpOptCard);
+
+        syncFpUi();
+    }
+
+    private PickRow addPickRow(LinearLayout parent, String id, String title, boolean dividerAbove,
+                               boolean animThumb, View.OnClickListener onDelete, Runnable onClick) {
+        if (dividerAbove) divider(parent);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(13), dp(16), dp(13));
+        row.setClickable(true);
+        row.setBackground(new RippleDrawable(
+                ColorStateList.valueOf((col(R.color.accent) & 0x00FFFFFF) | 0x33000000),
+                null, round(Color.WHITE, 0)));
+
+        FrameLayout thumb = new FrameLayout(this);
+        thumb.setClipToOutline(true);
+        ImageView img = new ImageView(this);
+        img.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int imgSz = dp(animThumb ? 38 : 32);
+        thumb.addView(img, new FrameLayout.LayoutParams(imgSz, imgSz, Gravity.CENTER));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        tlp.setMarginEnd(dp(14));
+        row.addView(thumb, tlp);
+
+        TextView tv = text(title, 15, col(R.color.text_primary));
+        tv.setSingleLine(true);
+        tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams ltp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ltp.setMarginEnd(dp(10));
+        row.addView(tv, ltp);
+
+        if (onDelete != null) {
+            FrameLayout del = new FrameLayout(this);
+            del.setClickable(true);
+            del.setBackground(new RippleDrawable(
+                    ColorStateList.valueOf((col(R.color.accent) & 0x00FFFFFF) | 0x33000000),
+                    null, round(Color.WHITE, 15)));
+            ImageView x = new ImageView(this);
+            x.setImageDrawable(icon(R.drawable.ic_close, col(R.color.text_muted)));
+            del.addView(x, new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER));
+            del.setOnClickListener(onDelete);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(30), dp(30));
+            dlp.setMarginEnd(dp(6));
+            row.addView(del, dlp);
+        }
+
+        RadioBadge badge = new RadioBadge(this);
+        row.addView(badge, new LinearLayout.LayoutParams(dp(22), dp(22)));
+
+        row.setOnClickListener(v -> onClick.run());
+        parent.addView(row);
+        return new PickRow(id, row, thumb, img, tv, badge);
+    }
+
+    private void addImportRow(LinearLayout parent) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(13), dp(16), dp(13));
+        row.setClickable(true);
+        row.setBackground(new RippleDrawable(
+                ColorStateList.valueOf((col(R.color.accent) & 0x00FFFFFF) | 0x33000000),
+                null, round(Color.WHITE, 0)));
+
+        FrameLayout thumb = new FrameLayout(this);
+        thumb.setBackground(round(blend(col(R.color.bg), col(R.color.accent), 0.28f), 14));
+        ImageView plus = new ImageView(this);
+        plus.setImageDrawable(icon(R.drawable.ic_fp_add, col(R.color.accent)));
+        thumb.addView(plus, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        tlp.setMarginEnd(dp(14));
+        row.addView(thumb, tlp);
+
+        TextView tv = text("Import custom image", 15, col(R.color.accent));
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        row.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        row.setOnClickListener(v -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("image/*");
+            intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/png", "image/webp"});
+            try {
+                startActivityForResult(intent, REQ_PICK_FP);
+            } catch (Exception e) {
+                Toast.makeText(this, "Cannot open file picker", Toast.LENGTH_SHORT).show();
+            }
+        });
+        parent.addView(row);
+    }
+
+    private void selectFpIcon(String id) {
+        if ("imported".equals(id) && importedFpBmp == null) return;
+        fpIconSel = id;
+        sp.edit().putString(Cfg.K_FP_ICON, id).apply();
+        syncFpUi();
+    }
+
+    private void selectFpAnim(String id) {
+        fpAnimSel = id;
+        sp.edit().putString(Cfg.K_FP_ANIM, id).apply();
+        if (!"creeper".equals(id)) stopCreeperPreview();
+        syncFpUi();
+    }
+
+    private void clearImportedFp() {
+        importedFpBmp = null;
+        SharedPreferences.Editor ed = sp.edit()
+                .remove(Cfg.K_FP_IMPORT_DATA)
+                .remove(Cfg.K_FP_IMPORT_NAME);
+        if ("imported".equals(fpIconSel)) {
+            fpIconSel = Cfg.D_FP_ICON;
+            ed.putString(Cfg.K_FP_ICON, fpIconSel);
+        }
+        ed.apply();
+        syncFpUi();
+    }
+
+    private void syncFpUi() {
+        boolean hasImported = importedFpBmp != null;
+        importedDivider.setVisibility(hasImported ? View.VISIBLE : View.GONE);
+        importedRow.row.setVisibility(hasImported ? View.VISIBLE : View.GONE);
+        for (PickRow pr : fpIconRows) pr.setSelected(pr.id.equals(fpIconSel));
+        for (PickRow pr : fpAnimRows) pr.setSelected(pr.id.equals(fpAnimSel));
+        updateFodPreview();
+    }
+
+    private void updateFodPreview() {
+        if (fodMode == 1) {
+            GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[]{0xFFF2F4F8, 0xFFDCDFE8});
+            g.setCornerRadius(dp(16));
+            g.setStroke(1, col(R.color.divider));
+            fodBox.setBackground(g);
+        } else if (fodMode == 2) {
+            fodBox.setBackground(roundBorder(0xFF000000, col(R.color.divider), 16, 1));
+        } else {
+            GradientDrawable g = new GradientDrawable();
+            g.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+            g.setGradientRadius(dp(140));
+            g.setColors(new int[]{0xFF1B1E28, 0xFF0B0B0C});
+            g.setCornerRadius(dp(16));
+            g.setStroke(1, col(R.color.divider));
+            fodBox.setBackground(g);
+        }
+
+        if ("custom_rings".equals(fpIconSel)) {
+            int res = fodMode == 0 ? R.drawable.fp_custom_normal
+                    : (fodMode == 1 ? R.drawable.fp_custom_light : R.drawable.fp_custom_aod);
+            fodIconView.setImageResource(res);
+            fodIconView.setAlpha(fodMode == 2 ? 0.85f : 1f);
+        } else if ("imported".equals(fpIconSel) && importedFpBmp != null) {
+            fodIconView.setImageBitmap(importedFpBmp);
+            fodIconView.setAlpha(fodMode == 2 ? 0.75f : 1f);
+        } else {
+            int tint = fodMode == 1 ? 0xFF666666 : 0xFFFFFFFF;
+            fodIconView.setImageDrawable(icon(R.drawable.ic_fp_default, tint));
+            fodIconView.setAlpha(fodMode == 2 ? 0.65f : 0.85f);
+        }
+    }
+
+    private void stopCreeperPreview() {
+        if (creeperTick != null) {
+            uiHandler.removeCallbacks(creeperTick);
+            creeperTick = null;
+        }
+        if (fodAnimView != null) fodAnimView.setVisibility(View.INVISIBLE);
+    }
+
+    private void playCreeperPreview() {
+        stopCreeperPreview();
+        fodAnimView.setVisibility(View.VISIBLE);
+        final int[] frame = {0};
+        creeperTick = new Runnable() {
+            @Override
+            public void run() {
+                if (frame[0] < CREEPER_PREVIEW_FRAMES.length) {
+                    fodAnimView.setImageResource(CREEPER_PREVIEW_FRAMES[frame[0]++]);
+                    uiHandler.postDelayed(this, 35);
+                } else {
+                    fodAnimView.setVisibility(View.INVISIBLE);
+                    creeperTick = null;
+                }
+            }
+        };
+        uiHandler.post(creeperTick);
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_PICK_FP || resultCode != RESULT_OK || data == null || data.getData() == null) {
+            return;
+        }
+        Uri uri = data.getData();
+        try (InputStream is = getContentResolver().openInputStream(uri)) {
+            if (is == null) return;
+            Bitmap decoded = BitmapFactory.decodeStream(is);
+            if (decoded == null) {
+                Toast.makeText(this, "Unsupported image file", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            Bitmap scaled = capBitmapSize(decoded, 256);
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            scaled.compress(Bitmap.CompressFormat.PNG, 100, baos);
+            String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+            String name = queryDisplayName(uri);
+
+            importedFpBmp = scaled;
+            importedRow.thumbImg.setImageBitmap(scaled);
+            importedRow.title.setText(name);
+            fpIconSel = "imported";
+            sp.edit()
+                    .putString(Cfg.K_FP_IMPORT_DATA, b64)
+                    .putString(Cfg.K_FP_IMPORT_NAME, name)
+                    .putString(Cfg.K_FP_ICON, "imported")
+                    .apply();
+            syncFpUi();
+        } catch (Exception e) {
+            Toast.makeText(this, "Import failed: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private static Bitmap capBitmapSize(Bitmap src, int maxPx) {
+        int w = src.getWidth(), h = src.getHeight();
+        if (w <= maxPx && h <= maxPx) return src;
+        float s = Math.min((float) maxPx / w, (float) maxPx / h);
+        Bitmap out = Bitmap.createScaledBitmap(src,
+                Math.max(1, Math.round(w * s)), Math.max(1, Math.round(h * s)), true);
+        if (out != src) src.recycle();
+        return out;
+    }
+
+    private static Bitmap decodeBase64Bitmap(String b64) {
+        try {
+            byte[] bytes = Base64.decode(b64, Base64.NO_WRAP);
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private String queryDisplayName(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String n = c.getString(0);
+                if (n != null && !n.trim().isEmpty()) return n;
+            }
+        } catch (Throwable ignored) {}
+        return "Imported icon";
+    }
+
+    private class PickRow {
+        final String id;
+        final LinearLayout row;
+        final FrameLayout thumb;
+        final ImageView thumbImg;
+        final TextView title;
+        final RadioBadge badge;
+
+        PickRow(String id, LinearLayout row, FrameLayout thumb, ImageView thumbImg, TextView title, RadioBadge badge) {
+            this.id = id;
+            this.row = row;
+            this.thumb = thumb;
+            this.thumbImg = thumbImg;
+            this.title = title;
+            this.badge = badge;
+        }
+
+        void setSelected(boolean sel) {
+            thumb.setBackground(roundBorder(col(R.color.ic_bg),
+                    col(sel ? R.color.accent : R.color.divider), 14, 1.5f));
+            badge.setChecked(sel);
+        }
+    }
+
+    private class RadioBadge extends View {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Drawable check;
+        private boolean checked;
+
+        RadioBadge(Context c) {
+            super(c);
+            check = icon(R.drawable.ic_check, col(R.color.on_accent));
+        }
+
+        void setChecked(boolean on) {
+            if (checked == on) return;
+            checked = on;
+            invalidate();
+        }
+
+        @Override
+        protected void onMeasure(int w, int h) { setMeasuredDimension(dp(22), dp(22)); }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            float cx = getWidth() / 2f, cy = getHeight() / 2f;
+            if (checked) {
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(col(R.color.accent));
+                c.drawCircle(cx, cy, dp(11), p);
+                int pad = dp(4);
+                check.setBounds(pad, pad, getWidth() - pad, getHeight() - pad);
+                check.draw(c);
+            } else {
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(dp(2));
+                p.setColor(col(R.color.track));
+                c.drawCircle(cx, cy, dp(10), p);
+            }
+        }
+    }
+
+    /** 3-segment sliding pill for Normal / Light / AOD preview mode (matches IconSegment). */
+    private class FodModeSegment extends View {
+        private final String[] labels = {"Normal", "Light", "AOD"};
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF r = new RectF();
+        private final ArgbEvaluator ev = new ArgbEvaluator();
+        private int index;
+        private float t;
+        private ValueAnimator anim;
+        private OnPick listener;
+
+        FodModeSegment(Context c, int idx) {
+            super(c);
+            index = idx;
+            t = idx;
+            p.setTextSize(spx(14));
+            p.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            p.setTextAlign(Paint.Align.CENTER);
+            setClickable(true);
+            setFocusable(true);
+        }
+
+        void setIndex(int i) {
+            if (i == index) return;
+            index = i;
+            if (anim != null) anim.cancel();
+            anim = ValueAnimator.ofFloat(t, i);
+            anim.setDuration(240);
+            anim.setInterpolator(new PathInterpolator(0.2f, 0f, 0f, 1f));
+            anim.addUpdateListener(a -> { t = (Float) a.getAnimatedValue(); invalidate(); });
+            anim.start();
+            if (listener != null) listener.pick(i);
+        }
+
+        @Override
+        protected void onMeasure(int w, int h) { setMeasuredDimension(MeasureSpec.getSize(w), dp(40)); }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            if (e.getAction() == MotionEvent.ACTION_DOWN) return true;
+            if (e.getAction() == MotionEvent.ACTION_UP) {
+                int i = Math.max(0, Math.min(2, (int) (e.getX() / (getWidth() / 3f))));
+                setIndex(i);
+                performClick();
+                return true;
+            }
+            return super.onTouchEvent(e);
+        }
+
+        @Override
+        public boolean performClick() { return super.performClick(); }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            float w = getWidth(), h = getHeight(), pad = dp(4), gap = dp(4);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(col(R.color.bg));
+            r.set(0, 0, w, h);
+            c.drawRoundRect(r, dp(14), dp(14), p);
+
+            float segW = (w - 2 * pad - 2 * gap) / 3f;
+            float left = pad + t * (segW + gap);
+            p.setColor(blend(col(R.color.bg), col(R.color.accent), 0.28f));
+            r.set(left, pad, left + segW, h - pad);
+            c.drawRoundRect(r, dp(10), dp(10), p);
+
+            float cy = h / 2f;
+            Paint.FontMetrics fm = p.getFontMetrics();
+            float ty = cy - (fm.ascent + fm.descent) / 2f;
+            for (int i = 0; i < 3; i++) {
+                float sel = Math.max(0f, 1f - Math.abs(t - i));
+                p.setColor((Integer) ev.evaluate(sel, col(R.color.text_secondary), col(R.color.accent)));
+                float cx = pad + i * (segW + gap) + segW / 2f;
+                c.drawText(labels[i], cx, ty, p);
+            }
+        }
     }
 
     private void restartSystemUi() {

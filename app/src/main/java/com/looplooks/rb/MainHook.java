@@ -17,6 +17,7 @@ import android.widget.RemoteViews;
 import android.widget.TextView;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.IXposedHookZygoteInit;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XSharedPreferences;
@@ -28,8 +29,11 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * Hooks HyperOS SystemUI (checked against MiuiSystemUI 17.03.260226.r):
  *  - MiuiBatteryMeterIconView        (percent outside the icon)  -> ring
  *  - MiuiHollowBatteryMeterIconView  (percent inside the icon)   -> ring with number inside
+ *  - MiuiGxzwFrameAnimation          (FOD icon & unlock animation)
  */
-public class MainHook implements IXposedHookLoadPackage {
+public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
+
+    static volatile String modulePath;
 
     private static final String ICON_VIEW = "com.android.systemui.statusbar.views.MiuiBatteryMeterIconView";
     private static final String HOLLOW_VIEW = "com.android.systemui.statusbar.views.MiuiHollowBatteryMeterIconView";
@@ -46,9 +50,29 @@ public class MainHook implements IXposedHookLoadPackage {
     private static int iconStyle = Cfg.D_ICON;           // 0 = ring, 1 = stock icon
     private static boolean percentLeft = Cfg.D_PCT_LEFT;
     private static boolean monoNotif = Cfg.D_MONO;
+    private static volatile String fpIcon = Cfg.D_FP_ICON;
+    private static volatile String fpAnim = Cfg.D_FP_ANIM;
+    private static volatile boolean fpBiometric = Cfg.D_FP_BIOMETRIC;
+    private static volatile String fpImportData = "";
     private static boolean warned = false;
 
-    private static void loadPrefs() {
+    static String fpIcon() { return fpIcon; }
+    static String fpAnim() { return fpAnim; }
+    static boolean fpBiometric() { return fpBiometric; }
+    static String fpImportData() { return fpImportData; }
+
+    static void reloadPrefsIfChanged() {
+        if (prefs == null || prefs.hasFileChanged()) {
+            loadPrefs();
+        }
+    }
+
+    @Override
+    public void initZygote(StartupParam startupParam) {
+        modulePath = startupParam.modulePath;
+    }
+
+    private static synchronized void loadPrefs() {
         try {
             if (prefs == null) {
                 prefs = new XSharedPreferences(Cfg.PKG, Cfg.FILE);
@@ -72,6 +96,10 @@ public class MainHook implements IXposedHookLoadPackage {
             iconStyle = prefs.getInt(Cfg.K_ICON, Cfg.D_ICON);
             percentLeft = prefs.getBoolean(Cfg.K_PCT_LEFT, Cfg.D_PCT_LEFT);
             monoNotif = prefs.getBoolean(Cfg.K_MONO, Cfg.D_MONO);
+            fpIcon = prefs.getString(Cfg.K_FP_ICON, Cfg.D_FP_ICON);
+            fpAnim = prefs.getString(Cfg.K_FP_ANIM, Cfg.D_FP_ANIM);
+            fpBiometric = prefs.getBoolean(Cfg.K_FP_BIOMETRIC, Cfg.D_FP_BIOMETRIC);
+            fpImportData = prefs.getString(Cfg.K_FP_IMPORT_DATA, "");
         } catch (Throwable t) {
             XposedBridge.log("RoundBattery: loadPrefs failed: " + t);
         }
@@ -114,6 +142,11 @@ public class MainHook implements IXposedHookLoadPackage {
             hookDateView(lpparam.classLoader);
         } catch (Throwable t) {
             XposedBridge.log("RoundBattery: date view hook failed: " + t);
+        }
+        try {
+            FingerprintHook.init(lpparam.classLoader);
+        } catch (Throwable t) {
+            XposedBridge.log("RoundBattery: fingerprint hook failed: " + t);
         }
     }
 
