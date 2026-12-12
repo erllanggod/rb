@@ -53,20 +53,23 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 
+import io.github.libxposed.service.XposedService;
+
 public class MainActivity extends Activity {
 
-    /** The Xposed hook replaces this to return true when the module is loaded. */
-    public static boolean isModuleActive() { return false; }
-
     private SharedPreferences sp;
-    private boolean prefsShared = true;
+    private boolean moduleActive = false;
+    private boolean syncingUi = false;
     private float dens;
     private final List<Object[]> sliders = new ArrayList<>();   // {SeekBar, TextView, key, def, min, tenths}
-    private final List<Object[]> switches = new ArrayList<>();  // {M3Switch, defaultChecked}
+    private final List<Object[]> switches = new ArrayList<>();  // {M3Switch, key, defaultChecked}
     private LinearLayout hdContent;
     private OrbitView orbit;
     private View scrim;
     private IconSegment iconSeg;
+    private DimGroup ringWrap;
+    private LinearLayout roundRow;
+    private final LoopLooksApp.ServiceCallback serviceCallback = this::onXposedServiceChanged;
 
     private static final int REQ_PICK_FP = 1001;
     private static final int[] CREEPER_PREVIEW_FRAMES = {
@@ -158,16 +161,22 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    @SuppressWarnings("deprecation")
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        try {
-            // LSPosed makes this file readable by System UI only when opened in this mode.
-            sp = getSharedPreferences(Cfg.FILE, Context.MODE_WORLD_READABLE);
-        } catch (SecurityException e) {
+        XposedService svc = LoopLooksApp.getXposedService();
+        if (svc != null) {
+            try {
+                sp = svc.getRemotePreferences(Cfg.FILE);
+                moduleActive = isSystemUiInScope(svc);
+            } catch (Throwable t) {
+                sp = getSharedPreferences(Cfg.FILE, Context.MODE_PRIVATE);
+                moduleActive = false;
+            }
+        } else {
             sp = getSharedPreferences(Cfg.FILE, Context.MODE_PRIVATE);
-            prefsShared = false;
+            moduleActive = false;
         }
+        LoopLooksApp.addServiceCallback(serviceCallback);
         dens = getResources().getDisplayMetrics().density;
         setupEdgeToEdge();
 
@@ -222,7 +231,7 @@ public class MainActivity extends Activity {
         root.addView(segCard);
 
         // Ring settings only apply to the ring icon, so they dim out when Default is picked.
-        final DimGroup ringWrap = new DimGroup(this);
+        ringWrap = new DimGroup(this);
         groupLabel(ringWrap, "Ring");
         LinearLayout ringCard = card();
         sliderRow(ringCard, "Size", Cfg.K_SIZE, Cfg.D_SIZE, 60, 260, true, false);
@@ -236,16 +245,16 @@ public class MainActivity extends Activity {
         groupLabel(root, "Options");
         LinearLayout optCard = card();
         optionRow(optCard, R.drawable.ic_opt_swap, "Percent on the left", null,
-                sp.getBoolean(Cfg.K_PCT_LEFT, Cfg.D_PCT_LEFT), Cfg.D_PCT_LEFT, false,
+                Cfg.K_PCT_LEFT, Cfg.D_PCT_LEFT, false,
                 on -> sp.edit().putBoolean(Cfg.K_PCT_LEFT, on).apply());
-        final LinearLayout roundRow = optionRow(optCard, R.drawable.ic_opt_round, "Round line ends", null,
-                sp.getBoolean(Cfg.K_ROUND, Cfg.D_ROUND), Cfg.D_ROUND, true,
+        roundRow = optionRow(optCard, R.drawable.ic_opt_round, "Round line ends", null,
+                Cfg.K_ROUND, Cfg.D_ROUND, true,
                 on -> sp.edit().putBoolean(Cfg.K_ROUND, on).apply());
         optionRow(optCard, R.drawable.ic_opt_lock, "Rotation lock icon", null,
-                sp.getBoolean(Cfg.K_ROTATE, Cfg.D_ROTATE), Cfg.D_ROTATE, true,
+                Cfg.K_ROTATE, Cfg.D_ROTATE, true,
                 on -> sp.edit().putBoolean(Cfg.K_ROTATE, on).apply());
         optionRow(optCard, R.drawable.ic_opt_notif, "Monochrome notification icons", null,
-                sp.getBoolean(Cfg.K_MONO, Cfg.D_MONO), Cfg.D_MONO, true,
+                Cfg.K_MONO, Cfg.D_MONO, true,
                 on -> sp.edit().putBoolean(Cfg.K_MONO, on).apply());
         root.addView(optCard);
 
@@ -335,18 +344,92 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // Status is shown by the green satellite on the orbit (red and still when inactive).
-        boolean active = isModuleActive() && prefsShared;
-        orbit.setActive(active);
-        orbit.setContentDescription(active ? "Module active" : "Module inactive");
-        if (!active) {
-            hdContent.setOnClickListener(v -> Toast.makeText(this,
-                    "Enable the module in LSPosed for System UI and this app, then reopen.",
-                    Toast.LENGTH_LONG).show());
-        }
+        updateActiveStatus();
 
         header.addView(hdContent, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return header;
+    }
+
+    private void updateActiveStatus() {
+        if (orbit != null) {
+            orbit.setActive(moduleActive);
+            orbit.setContentDescription(moduleActive ? "Module active" : "Module inactive");
+        }
+        if (hdContent != null) {
+            if (moduleActive) {
+                hdContent.setOnClickListener(null);
+                hdContent.setClickable(false);
+            } else {
+                hdContent.setOnClickListener(v -> Toast.makeText(this,
+                        "Enable the module in LSPosed for System UI, then reopen.",
+                        Toast.LENGTH_LONG).show());
+            }
+        }
+    }
+
+    private static boolean isSystemUiInScope(XposedService svc) {
+        try {
+            return svc.getScope().contains("com.android.systemui");
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private void onXposedServiceChanged(XposedService svc) {
+        if (isFinishing() || isDestroyed()) return;
+        if (svc != null) {
+            try {
+                sp = svc.getRemotePreferences(Cfg.FILE);
+                moduleActive = isSystemUiInScope(svc);
+                updateActiveStatus();
+                syncUiFromPrefs();
+                return;
+            } catch (Throwable ignored) {}
+        }
+        moduleActive = false;
+        updateActiveStatus();
+    }
+
+    private void syncUiFromPrefs() {
+        syncingUi = true;
+        try {
+            for (Object[] s : sliders) {
+                SeekBar sb = (SeekBar) s[0];
+                TextView tv = (TextView) s[1];
+                String key = (String) s[2];
+                int def = (Integer) s[3], min = (Integer) s[4];
+                boolean tenths = (Boolean) s[5];
+                int cur = sp.getInt(key, def);
+                sb.setProgress(cur - min);
+                tv.setText(fmt(cur, tenths));
+            }
+            int iconStyle = sp.getInt(Cfg.K_ICON, Cfg.D_ICON);
+            iconSeg.setIndex(iconStyle, false);
+            ringWrap.setDim(iconStyle == 1, false);
+            dimRow(roundRow, iconStyle == 1, false);
+            for (Object[] s : switches) {
+                M3Switch sw = (M3Switch) s[0];
+                String key = (String) s[1];
+                boolean def = (Boolean) s[2];
+                sw.setChecked(sp.getBoolean(key, def), false);
+            }
+            fpIconSel = sp.getString(Cfg.K_FP_ICON, Cfg.D_FP_ICON);
+            fpAnimSel = sp.getString(Cfg.K_FP_ANIM, Cfg.D_FP_ANIM);
+            String impData = sp.getString(Cfg.K_FP_IMPORT_DATA, "");
+            importedFpBmp = (impData != null && !impData.isEmpty()) ? decodeBase64Bitmap(impData) : null;
+            if (importedFpBmp != null) {
+                importedRow.thumbImg.setImageBitmap(importedFpBmp);
+                String impName = sp.getString(Cfg.K_FP_IMPORT_NAME, "Imported icon");
+                importedRow.title.setText((impName != null && !impName.isEmpty()) ? impName : "Imported icon");
+            }
+            if ("imported".equals(fpIconSel) && importedFpBmp == null) {
+                fpIconSel = Cfg.D_FP_ICON;
+            }
+            syncFpUi();
+        } finally {
+            syncingUi = false;
+        }
     }
 
     private void sliderRow(LinearLayout card, String label, String key, int def,
@@ -378,7 +461,7 @@ public class MainActivity extends Activity {
             @Override public void onProgressChanged(SeekBar s, int p, boolean user) {
                 int val = p + min;
                 value.setText(fmt(val, tenthsDp));
-                sp.edit().putInt(key, val).apply();
+                if (!syncingUi) sp.edit().putInt(key, val).apply();
             }
             @Override public void onStartTrackingTouch(SeekBar s) {}
             @Override public void onStopTrackingTouch(SeekBar s) {}
@@ -404,7 +487,8 @@ public class MainActivity extends Activity {
     }
 
     private LinearLayout optionRow(LinearLayout card, int iconRes, String title, String sub,
-                           boolean checked, boolean def, boolean dividerAbove, OnToggle l) {
+                           String key, boolean def, boolean dividerAbove, OnToggle l) {
+        boolean checked = sp.getBoolean(key, def);
         if (dividerAbove) divider(card);
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -433,7 +517,7 @@ public class MainActivity extends Activity {
         row.addView(sw, new LinearLayout.LayoutParams(dp(52), dp(32)));
         row.setOnClickListener(v -> sw.performClick());
         card.addView(row);
-        switches.add(new Object[]{sw, def});
+        switches.add(new Object[]{sw, key, def});
         return row;
     }
 
@@ -454,13 +538,14 @@ public class MainActivity extends Activity {
         }
         iconSeg.setIndex(Cfg.D_ICON, true);
         // Switches write their own prefs through the listener.
-        for (Object[] s : switches) ((M3Switch) s[0]).setChecked((Boolean) s[1], true);
+        for (Object[] s : switches) ((M3Switch) s[0]).setChecked((Boolean) s[2], true);
         selectFpIcon(Cfg.D_FP_ICON);
         selectFpAnim(Cfg.D_FP_ANIM);
     }
 
     @Override
     protected void onDestroy() {
+        LoopLooksApp.removeServiceCallback(serviceCallback);
         stopCreeperPreview();
         super.onDestroy();
     }
@@ -566,7 +651,7 @@ public class MainActivity extends Activity {
         groupLabel(root, "Fingerprint options");
         LinearLayout fpOptCard = card();
         optionRow(fpOptCard, R.drawable.ic_opt_biometric, "Replace icon in biometric", null,
-                sp.getBoolean(Cfg.K_FP_BIOMETRIC, Cfg.D_FP_BIOMETRIC), Cfg.D_FP_BIOMETRIC, false,
+                Cfg.K_FP_BIOMETRIC, Cfg.D_FP_BIOMETRIC, false,
                 on -> sp.edit().putBoolean(Cfg.K_FP_BIOMETRIC, on).apply());
         root.addView(fpOptCard);
 
@@ -965,12 +1050,15 @@ public class MainActivity extends Activity {
     }
 
     private void restartSystemUi() {
-        try {
-            Process pr = Runtime.getRuntime().exec(new String[]{"su", "-c", "killall com.android.systemui"});
-            pr.waitFor();
-        } catch (Exception e) {
-            Toast.makeText(this, "Root failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
-        }
+        // Brief delay lets any pending RemotePreferences apply() IPC flush before SystemUI restarts.
+        uiHandler.postDelayed(() -> {
+            try {
+                Process pr = Runtime.getRuntime().exec(new String[]{"su", "-c", "killall com.android.systemui"});
+                pr.waitFor();
+            } catch (Exception e) {
+                Toast.makeText(this, "Root failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        }, 120);
     }
 
     /** Vertical group that can be greyed out and blocks touches while dimmed. */

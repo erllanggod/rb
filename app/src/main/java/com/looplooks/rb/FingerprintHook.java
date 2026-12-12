@@ -1,9 +1,7 @@
 package com.looplooks.rb;
 
-import android.app.AndroidAppHelper;
 import android.content.Context;
 import android.content.res.Resources;
-import android.content.res.XModuleResources;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -17,9 +15,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.concurrent.ConcurrentHashMap;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
+import io.github.libxposed.api.XposedInterface;
 
 /**
  * Hooks HyperOS MiuiGxzwFrameAnimation.decodeBitmap(res, useRawStream) to replace:
@@ -76,9 +72,9 @@ final class FingerprintHook {
 
     private FingerprintHook() {}
 
-    static void init(ClassLoader cl) {
+    static void init(XposedInterface xposed, ClassLoader cl) throws Exception {
         initGxzwUtilsReflection(cl);
-        Class<?> cls = XposedHelpers.findClass(FRAME_ANIM_CLASS, cl);
+        Class<?> cls = Reflect.findClass(FRAME_ANIM_CLASS, cl);
         int hooked = 0;
         for (Method m : cls.getDeclaredMethods()) {
             if (!"decodeBitmap".equals(m.getName())) continue;
@@ -88,67 +84,61 @@ final class FingerprintHook {
             boolean p1Ok = pt[1] == boolean.class || pt[1] == Boolean.class;
             if (!p0Ok || !p1Ok) continue;
             m.setAccessible(true);
-            XposedBridge.hookMethod(m, new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    try {
-                        handleDecode(param);
-                    } catch (Throwable t) {
-                        XposedBridge.log("RoundBattery: fingerprint decode hook failed: " + t);
-                    }
+            xposed.hook(m).intercept(chain -> {
+                try {
+                    Bitmap custom = handleDecode(chain.getThisObject(), chain.getArg(0), chain.getArg(1));
+                    if (custom != null) return custom;
+                } catch (Throwable t) {
+                    MainHook.logWarn("fingerprint decode hook failed", t);
                 }
+                return chain.proceed();
             });
             hooked++;
         }
         if (hooked == 0) {
-            XposedBridge.log("RoundBattery: MiuiGxzwFrameAnimation.decodeBitmap not found");
+            MainHook.logWarn("MiuiGxzwFrameAnimation.decodeBitmap not found", null);
         }
     }
 
-    private static void handleDecode(XC_MethodHook.MethodHookParam param) {
-        Object arg0 = param.args[0];
-        if (arg0 == null) return;
-        boolean useRawStream = Boolean.TRUE.equals(param.args[1]);
+    private static Bitmap handleDecode(Object frameAnim, Object arg0, Object arg1) {
+        if (arg0 == null) return null;
+        boolean useRawStream = Boolean.TRUE.equals(arg1);
 
         MainHook.reloadPrefsIfChanged();
         String fpIcon = MainHook.fpIcon();
         String fpAnim = MainHook.fpAnim();
         boolean iconActive = !Cfg.D_FP_ICON.equals(fpIcon);
         boolean animActive = "creeper".equals(fpAnim);
-        if (!iconActive && !animActive) return;
+        if (!iconActive && !animActive) return null;
 
-        Context ctx = resolveContext(param.thisObject);
-        if (ctx == null) return;
+        Context ctx = resolveContext(frameAnim);
+        if (ctx == null) return null;
         Resources sysRes = ctx.getResources();
-        if (sysRes == null) return;
+        if (sysRes == null) return null;
 
         // Handle theme animation string paths when Creeper is selected
         if (arg0 instanceof String) {
-            if (!animActive || !useRawStream) return;
+            if (!animActive || !useRawStream) return null;
             int idx = parseThemeAnimFrameIndex((String) arg0);
-            if (idx < 0) return;
-            Bitmap frame = loadCreeperFrame(ctx, idx);
-            if (frame != null) param.setResult(frame);
-            return;
+            if (idx < 0) return null;
+            return loadCreeperFrame(ctx, idx);
         }
 
-        if (!(arg0 instanceof Number)) return;
+        if (!(arg0 instanceof Number)) return null;
         int resId = ((Number) arg0).intValue();
-        if (resId == 0) return;
+        if (resId == 0) return null;
 
         int tag = classifyRes(sysRes, resId);
-        if (tag == TAG_OTHER) return;
+        if (tag == TAG_OTHER) return null;
 
         if (tag >= 0) {
-            if (!animActive) return;
-            Bitmap frame = loadCreeperFrame(ctx, tag);
-            if (frame != null) param.setResult(frame);
-            return;
+            if (!animActive) return null;
+            return loadCreeperFrame(ctx, tag);
         }
 
-        if (!iconActive) return;
+        if (!iconActive) return null;
         boolean isBio = tag == TAG_ICON_BIO_GREY || tag == TAG_ICON_BIO_NORMAL;
-        if (isBio && !MainHook.fpBiometric()) return;
+        if (isBio && !MainHook.fpBiometric()) return null;
 
         // Match the actual optical/LHBM sensor light circle (MiuiGxzwUtils.GXZW_ICON_WIDTH/HEIGHT),
         // compensating for GXZW_ANIM_SCALE when HyperOS decodes the background icon with useRawStream=true.
@@ -156,16 +146,14 @@ final class FingerprintHook {
         int[] target = getTargetIconSize(ctx, sysRes, sizeRefId, useRawStream);
 
         Bitmap raw = loadCustomIconRaw(ctx, fpIcon, tag);
-        if (raw == null) return;
+        if (raw == null) return null;
         Bitmap fitted = fitVisibleContentToSize(raw, target[0], target[1]);
-        if (fitted != null && !fitted.isRecycled()) {
-            param.setResult(fitted);
-        }
+        return (fitted != null && !fitted.isRecycled()) ? fitted : null;
     }
 
     private static void initGxzwUtilsReflection(ClassLoader cl) {
         try {
-            Class<?> utils = XposedHelpers.findClassIfExists(GXZW_UTILS_CLASS, cl);
+            Class<?> utils = Reflect.findClassIfExists(GXZW_UTILS_CLASS, cl);
             if (utils == null) return;
             fIconWidth = findStaticField(utils, "GXZW_ICON_WIDTH");
             fIconHeight = findStaticField(utils, "GXZW_ICON_HEIGHT");
@@ -233,15 +221,21 @@ final class FingerprintHook {
     private static Context resolveContext(Object frameAnim) {
         if (frameAnim != null) {
             try {
-                Object c = XposedHelpers.getObjectField(frameAnim, "mContext");
+                Object c = Reflect.getObjectField(frameAnim, "mContext");
                 if (c instanceof Context) return (Context) c;
             } catch (Throwable ignored) {}
         }
         try {
-            return AndroidAppHelper.currentApplication();
-        } catch (Throwable ignored) {
-            return null;
-        }
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = at.getMethod("currentApplication").invoke(null);
+            if (app instanceof Context) return (Context) app;
+            Object thread = at.getMethod("currentActivityThread").invoke(null);
+            if (thread != null) {
+                Object sysCtx = at.getMethod("getSystemContext").invoke(thread);
+                if (sysCtx instanceof Context) return (Context) sysCtx;
+            }
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     private static int getStockNormalResId(Resources sysRes, int fallback) {
@@ -341,11 +335,14 @@ final class FingerprintHook {
         Resources r = modRes;
         if (r != null) return r;
         try {
-            r = ctx.getPackageManager().getResourcesForApplication(Cfg.PKG);
+            MainHook mod = MainHook.instance;
+            if (mod != null) {
+                r = ctx.getPackageManager().getResourcesForApplication(mod.getModuleApplicationInfo());
+            }
         } catch (Throwable ignored) {}
-        if (r == null && MainHook.modulePath != null) {
+        if (r == null) {
             try {
-                r = XModuleResources.createInstance(MainHook.modulePath, null);
+                r = ctx.getPackageManager().getResourcesForApplication(Cfg.PKG);
             } catch (Throwable ignored) {}
         }
         if (r != null) modRes = r;
@@ -368,7 +365,7 @@ final class FingerprintHook {
                 opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
                 return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
             } catch (Throwable t) {
-                XposedBridge.log("RoundBattery: decode imported fp failed: " + t);
+                MainHook.logWarn("decode imported fp failed", t);
                 return null;
             }
         }

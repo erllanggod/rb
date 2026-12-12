@@ -2,151 +2,175 @@ package com.looplooks.rb;
 
 import android.app.Notification;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.database.ContentObserver;
 import android.graphics.Canvas;
 import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.service.notification.StatusBarNotification;
+import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.RemoteViews;
 import android.widget.TextView;
 
-import de.robv.android.xposed.IXposedHookLoadPackage;
-import de.robv.android.xposed.IXposedHookZygoteInit;
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XC_MethodReplacement;
-import de.robv.android.xposed.XSharedPreferences;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-import de.robv.android.xposed.callbacks.XC_LoadPackage;
+import androidx.annotation.NonNull;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+
+import io.github.libxposed.api.XposedInterface;
+import io.github.libxposed.api.XposedModule;
 
 /**
- * Hooks HyperOS SystemUI (checked against MiuiSystemUI 17.03.260226.r):
+ * Hooks HyperOS SystemUI (checked against MiuiSystemUI 17.03.260226.r) via modern libxposed API 101+:
  *  - MiuiBatteryMeterIconView        (percent outside the icon)  -> ring
  *  - MiuiHollowBatteryMeterIconView  (percent inside the icon)   -> ring with number inside
  *  - MiuiGxzwFrameAnimation          (FOD icon & unlock animation)
  */
-public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
+public class MainHook extends XposedModule {
 
-    static volatile String modulePath;
-
+    private static final String TAG = "LoopLooks";
     private static final String ICON_VIEW = "com.android.systemui.statusbar.views.MiuiBatteryMeterIconView";
     private static final String HOLLOW_VIEW = "com.android.systemui.statusbar.views.MiuiHollowBatteryMeterIconView";
     private static final String DATE_VIEW = "com.android.systemui.controlcenter.phone.widget.ControlCenterDateView";
     private static final String METER_VIEW = "com.android.systemui.statusbar.views.MiuiBatteryMeterView";
 
-    private static XSharedPreferences prefs;
-    private static float sizeDp = Cfg.D_SIZE / 10f;
-    private static float strokeDp = Cfg.D_STROKE / 10f;
-    private static float gapDp = Cfg.D_GAP / 10f;
-    private static int trackAlpha = Cfg.D_TRACK;
-    private static boolean rotateIcon = Cfg.D_ROTATE;
-    private static boolean roundEnds = Cfg.D_ROUND;
-    private static int iconStyle = Cfg.D_ICON;           // 0 = ring, 1 = stock icon
-    private static boolean percentLeft = Cfg.D_PCT_LEFT;
-    private static boolean monoNotif = Cfg.D_MONO;
+    static volatile MainHook instance;
+
+    private static volatile SharedPreferences remotePrefs;
+    private static volatile boolean hookedSystemUi = false;
+    private static final SharedPreferences.OnSharedPreferenceChangeListener PREF_LISTENER =
+            (prefs, key) -> loadPrefs();
+
+    private static volatile float sizeDp = Cfg.D_SIZE / 10f;
+    private static volatile float strokeDp = Cfg.D_STROKE / 10f;
+    private static volatile float gapDp = Cfg.D_GAP / 10f;
+    private static volatile int trackAlpha = Cfg.D_TRACK;
+    private static volatile boolean rotateIcon = Cfg.D_ROTATE;
+    private static volatile boolean roundEnds = Cfg.D_ROUND;
+    private static volatile int iconStyle = Cfg.D_ICON;           // 0 = ring, 1 = stock icon
+    private static volatile boolean percentLeft = Cfg.D_PCT_LEFT;
+    private static volatile boolean monoNotif = Cfg.D_MONO;
     private static volatile String fpIcon = Cfg.D_FP_ICON;
     private static volatile String fpAnim = Cfg.D_FP_ANIM;
     private static volatile boolean fpBiometric = Cfg.D_FP_BIOMETRIC;
     private static volatile String fpImportData = "";
-    private static boolean warned = false;
+
+    public MainHook() {
+        super();
+    }
 
     static String fpIcon() { return fpIcon; }
     static String fpAnim() { return fpAnim; }
     static boolean fpBiometric() { return fpBiometric; }
     static String fpImportData() { return fpImportData; }
 
+    static void logWarn(String msg, Throwable t) {
+        MainHook m = instance;
+        if (m != null) {
+            if (t != null) m.log(Log.WARN, TAG, msg, t);
+            else m.log(Log.WARN, TAG, msg);
+        } else {
+            if (t != null) Log.w(TAG, msg, t);
+            else Log.w(TAG, msg);
+        }
+    }
+
     static void reloadPrefsIfChanged() {
-        if (prefs == null || prefs.hasFileChanged()) {
-            loadPrefs();
-        }
-    }
-
-    @Override
-    public void initZygote(StartupParam startupParam) {
-        modulePath = startupParam.modulePath;
-    }
-
-    private static synchronized void loadPrefs() {
-        try {
-            if (prefs == null) {
-                prefs = new XSharedPreferences(Cfg.PKG, Cfg.FILE);
-            } else {
-                prefs.reload();
-            }
-            if (!prefs.getFile().canRead()) {
-                if (!warned) {
-                    warned = true;
-                    XposedBridge.log("RoundBattery: settings file not readable, using defaults. "
-                            + "Enable the module for System UI AND for Round Battery in LSPosed, then reopen the app.");
-                }
-                return;
-            }
-            sizeDp = prefs.getInt(Cfg.K_SIZE, Cfg.D_SIZE) / 10f;
-            strokeDp = prefs.getInt(Cfg.K_STROKE, Cfg.D_STROKE) / 10f;
-            gapDp = prefs.getInt(Cfg.K_GAP, Cfg.D_GAP) / 10f;
-            trackAlpha = prefs.getInt(Cfg.K_TRACK, Cfg.D_TRACK);
-            rotateIcon = prefs.getBoolean(Cfg.K_ROTATE, Cfg.D_ROTATE);
-            roundEnds = prefs.getBoolean(Cfg.K_ROUND, Cfg.D_ROUND);
-            iconStyle = prefs.getInt(Cfg.K_ICON, Cfg.D_ICON);
-            percentLeft = prefs.getBoolean(Cfg.K_PCT_LEFT, Cfg.D_PCT_LEFT);
-            monoNotif = prefs.getBoolean(Cfg.K_MONO, Cfg.D_MONO);
-            fpIcon = prefs.getString(Cfg.K_FP_ICON, Cfg.D_FP_ICON);
-            fpAnim = prefs.getString(Cfg.K_FP_ANIM, Cfg.D_FP_ANIM);
-            fpBiometric = prefs.getBoolean(Cfg.K_FP_BIOMETRIC, Cfg.D_FP_BIOMETRIC);
-            fpImportData = prefs.getString(Cfg.K_FP_IMPORT_DATA, "");
-        } catch (Throwable t) {
-            XposedBridge.log("RoundBattery: loadPrefs failed: " + t);
-        }
-    }
-
-    @Override
-    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-        if (Cfg.PKG.equals(lpparam.packageName)) {
-            try {
-                XposedHelpers.findAndHookMethod(Cfg.PKG + ".MainActivity", lpparam.classLoader,
-                        "isModuleActive", XC_MethodReplacement.returnConstant(true));
-            } catch (Throwable t) {
-                XposedBridge.log("RoundBattery: active flag hook failed: " + t);
-            }
-            return;
-        }
-        if (!"com.android.systemui".equals(lpparam.packageName)) return;
         loadPrefs();
+    }
+
+    private synchronized void initRemotePrefs() {
+        if (remotePrefs != null) return;
         try {
-            hookIcon(XposedHelpers.findClass(ICON_VIEW, lpparam.classLoader), false);
+            SharedPreferences p = getRemotePreferences(Cfg.FILE);
+            remotePrefs = p;
+            p.registerOnSharedPreferenceChangeListener(PREF_LISTENER);
+            loadPrefs();
         } catch (Throwable t) {
-            XposedBridge.log("RoundBattery: icon view hook failed: " + t);
+            logWarn("getRemotePreferences failed", t);
+        }
+    }
+
+    private static void loadPrefs() {
+        SharedPreferences p = remotePrefs;
+        if (p == null) {
+            MainHook m = instance;
+            if (m != null) {
+                m.initRemotePrefs();
+                p = remotePrefs;
+            }
+        }
+        if (p == null) return;
+        try {
+            sizeDp = p.getInt(Cfg.K_SIZE, Cfg.D_SIZE) / 10f;
+            strokeDp = p.getInt(Cfg.K_STROKE, Cfg.D_STROKE) / 10f;
+            gapDp = p.getInt(Cfg.K_GAP, Cfg.D_GAP) / 10f;
+            trackAlpha = p.getInt(Cfg.K_TRACK, Cfg.D_TRACK);
+            rotateIcon = p.getBoolean(Cfg.K_ROTATE, Cfg.D_ROTATE);
+            roundEnds = p.getBoolean(Cfg.K_ROUND, Cfg.D_ROUND);
+            iconStyle = p.getInt(Cfg.K_ICON, Cfg.D_ICON);
+            percentLeft = p.getBoolean(Cfg.K_PCT_LEFT, Cfg.D_PCT_LEFT);
+            monoNotif = p.getBoolean(Cfg.K_MONO, Cfg.D_MONO);
+            fpIcon = p.getString(Cfg.K_FP_ICON, Cfg.D_FP_ICON);
+            fpAnim = p.getString(Cfg.K_FP_ANIM, Cfg.D_FP_ANIM);
+            fpBiometric = p.getBoolean(Cfg.K_FP_BIOMETRIC, Cfg.D_FP_BIOMETRIC);
+            fpImportData = p.getString(Cfg.K_FP_IMPORT_DATA, "");
+        } catch (Throwable t) {
+            logWarn("loadPrefs failed", t);
+        }
+    }
+
+    @Override
+    public void onModuleLoaded(@NonNull ModuleLoadedParam param) {
+        instance = this;
+        initRemotePrefs();
+    }
+
+    @Override
+    public void onPackageReady(@NonNull PackageReadyParam param) {
+        if (!"com.android.systemui".equals(param.getPackageName())) return;
+        if (hookedSystemUi) return;
+        hookedSystemUi = true;
+        instance = this;
+        initRemotePrefs();
+        loadPrefs();
+
+        ClassLoader cl = param.getClassLoader();
+        try {
+            hookIcon(Reflect.findClass(ICON_VIEW, cl), false);
+        } catch (Throwable t) {
+            logWarn("icon view hook failed", t);
         }
         try {
-            hookIcon(XposedHelpers.findClass(HOLLOW_VIEW, lpparam.classLoader), true);
+            hookIcon(Reflect.findClass(HOLLOW_VIEW, cl), true);
         } catch (Throwable t) {
-            XposedBridge.log("RoundBattery: hollow view hook failed: " + t);
+            logWarn("hollow view hook failed", t);
         }
         try {
-            hookMeter(lpparam.classLoader);
+            hookMeter(cl);
         } catch (Throwable t) {
-            XposedBridge.log("RoundBattery: meter view hook failed: " + t);
+            logWarn("meter view hook failed", t);
         }
         try {
-            hookMonoNotif(lpparam.classLoader);
+            hookMonoNotif(cl);
         } catch (Throwable t) {
-            XposedBridge.log("RoundBattery: monochrome notification hook failed: " + t);
+            logWarn("monochrome notification hook failed", t);
         }
         try {
-            hookDateView(lpparam.classLoader);
+            hookDateView(cl);
         } catch (Throwable t) {
-            XposedBridge.log("RoundBattery: date view hook failed: " + t);
+            logWarn("date view hook failed", t);
         }
         try {
-            FingerprintHook.init(lpparam.classLoader);
+            FingerprintHook.init(this, cl);
         } catch (Throwable t) {
-            XposedBridge.log("RoundBattery: fingerprint hook failed: " + t);
+            logWarn("fingerprint hook failed", t);
         }
     }
 
@@ -160,91 +184,84 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         return Character.toLowerCase(base.charAt(0)) + base.substring(1);
     }
 
-    private void hookIcon(Class<?> icon, final boolean hollow) {
-        XposedHelpers.findAndHookMethod(icon, "onMeasure", int.class, int.class, new XC_MethodReplacement() {
-            @Override
-            protected Object replaceHookedMethod(MethodHookParam p) throws Throwable {
-                loadPrefs();
-                if (iconStyle == 1) {
-                    // Default icon: leave the stock measure alone.
-                    return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
-                }
-                View v = (View) p.thisObject;
-                // Non-hollow: 1dp left pad + ring + gap on the right (this is the gap to the percent text).
-                // Hollow (percent inside the ring): ring + 1dp each side, no gap.
-                int w = hollow
-                        ? Math.round(dp(v, sizeDp + 2f))
-                        : Math.round(dp(v, 1f + sizeDp + gapDp));
-                int h = View.MeasureSpec.getSize((Integer) p.args[1]);
-                XposedHelpers.callMethod(v, "setMeasuredDimension", w, h);
-                return null;
+    private void hookIcon(Class<?> icon, final boolean hollow) throws Exception {
+        Method onMeasure = Reflect.findMethod(icon, "onMeasure", int.class, int.class);
+        hook(onMeasure).intercept(chain -> {
+            loadPrefs();
+            if (iconStyle == 1) {
+                // Default icon: leave the stock measure alone.
+                return chain.proceed();
             }
+            View v = (View) chain.getThisObject();
+            // Non-hollow: 1dp left pad + ring + gap on the right (this is the gap to the percent text).
+            // Hollow (percent inside the ring): ring + 1dp each side, no gap.
+            int w = hollow
+                    ? Math.round(dp(v, sizeDp + 2f))
+                    : Math.round(dp(v, 1f + sizeDp + gapDp));
+            int h = View.MeasureSpec.getSize((Integer) chain.getArg(1));
+            Reflect.callSetMeasuredDimension(v, w, h);
+            return null;
         });
 
-        XposedHelpers.findAndHookMethod(icon, "onDraw", Canvas.class, new XC_MethodReplacement() {
-            private final Paint track = new Paint(Paint.ANTI_ALIAS_FLAG);
-            private final Paint arc = new Paint(Paint.ANTI_ALIAS_FLAG);
-            private final Paint txt = new Paint(Paint.ANTI_ALIAS_FLAG);
-            private final RectF box = new RectF();
-
-            @Override
-            protected Object replaceHookedMethod(MethodHookParam p) {
-                try {
-                    if (iconStyle == 1) {
-                        // Default icon: let the stock onDraw run.
-                        XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
-                        return null;
-                    }
-                    View v = (View) p.thisObject;
-                    Canvas c = (Canvas) p.args[0];
-                    int level = XposedHelpers.getIntField(v, f(hollow, "Level"));
-                    int color = pickColor(v, hollow);
-
-                    float d = dp(v, sizeDp);
-                    float sw = dp(v, strokeDp);
-                    // Percent on the left: the gap sits in front of the ring, mirroring the right-hand layout.
-                    float cx = hollow ? v.getWidth() / 2f
-                            : (percentLeft ? dp(v, gapDp) : dp(v, 1f)) + d / 2f;
-                    float cy = v.getHeight() / 2f;
-                    float r = (d - sw) / 2f;
-                    box.set(cx - r, cy - r, cx + r, cy + r);
-
-                    track.setStyle(Paint.Style.STROKE);
-                    track.setStrokeWidth(sw);
-                    track.setColor(color);
-                    track.setAlpha(Math.round(255f * trackAlpha / 100f));
-
-                    arc.setStyle(Paint.Style.STROKE);
-                    arc.setStrokeWidth(sw);
-                    arc.setColor(color);
-                    arc.setStrokeCap(roundEnds ? Paint.Cap.ROUND : Paint.Cap.BUTT);
-
-                    c.drawArc(box, 0, 360, false, track);
-                    float sweep = 360f * Math.max(0, Math.min(100, level)) / 100f;
-                    if (sweep > 0f) c.drawArc(box, -90, sweep, false, arc);
-
-                    if (hollow) {
-                        String s = String.valueOf(level);
-                        float inner = d - 2f * sw;
-                        txt.setColor(color);
-                        txt.setTypeface(Typeface.DEFAULT_BOLD);
-                        txt.setTextAlign(Paint.Align.CENTER);
-                        float size = inner * 0.75f;
-                        txt.setTextSize(size);
-                        float maxW = inner * 0.9f;
-                        float tw = txt.measureText(s);
-                        if (tw > maxW) txt.setTextSize(size * maxW / tw);
-                        Paint.FontMetrics fm = txt.getFontMetrics();
-                        c.drawText(s, cx, cy - (fm.ascent + fm.descent) / 2f, txt);
-                    }
-                } catch (Throwable t) {
-                    XposedBridge.log("RoundBattery: onDraw failed: " + t);
-                }
-                return null;
+        Method onDraw = Reflect.findMethod(icon, "onDraw", Canvas.class);
+        final Paint track = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint arc = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint txt = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final RectF box = new RectF();
+        hook(onDraw).intercept(chain -> {
+            if (iconStyle == 1) {
+                // Default icon: let the stock onDraw run.
+                return chain.proceed();
             }
+            try {
+                View v = (View) chain.getThisObject();
+                Canvas c = (Canvas) chain.getArg(0);
+                int level = Reflect.getIntField(v, f(hollow, "Level"));
+                int color = pickColor(v, hollow);
+
+                float d = dp(v, sizeDp);
+                float sw = dp(v, strokeDp);
+                // Percent on the left: the gap sits in front of the ring, mirroring the right-hand layout.
+                float cx = hollow ? v.getWidth() / 2f
+                        : (percentLeft ? dp(v, gapDp) : dp(v, 1f)) + d / 2f;
+                float cy = v.getHeight() / 2f;
+                float r = (d - sw) / 2f;
+                box.set(cx - r, cy - r, cx + r, cy + r);
+
+                track.setStyle(Paint.Style.STROKE);
+                track.setStrokeWidth(sw);
+                track.setColor(color);
+                track.setAlpha(Math.round(255f * trackAlpha / 100f));
+
+                arc.setStyle(Paint.Style.STROKE);
+                arc.setStrokeWidth(sw);
+                arc.setColor(color);
+                arc.setStrokeCap(roundEnds ? Paint.Cap.ROUND : Paint.Cap.BUTT);
+
+                c.drawArc(box, 0, 360, false, track);
+                float sweep = 360f * Math.max(0, Math.min(100, level)) / 100f;
+                if (sweep > 0f) c.drawArc(box, -90, sweep, false, arc);
+
+                if (hollow) {
+                    String s = String.valueOf(level);
+                    float inner = d - 2f * sw;
+                    txt.setColor(color);
+                    txt.setTypeface(Typeface.DEFAULT_BOLD);
+                    txt.setTextAlign(Paint.Align.CENTER);
+                    float size = inner * 0.75f;
+                    txt.setTextSize(size);
+                    float maxW = inner * 0.9f;
+                    float tw = txt.measureText(s);
+                    if (tw > maxW) txt.setTextSize(size * maxW / tw);
+                    Paint.FontMetrics fm = txt.getFontMetrics();
+                    c.drawText(s, cx, cy - (fm.ascent + fm.descent) / 2f, txt);
+                }
+            } catch (Throwable t) {
+                logWarn("onDraw failed", t);
+            }
+            return null;
         });
     }
-
 
     // ---- Monochrome status bar notification icons ("Android" notification style) ----
     // On CN-based builds SystemUI ignores that style: the icon code only takes the small-icon path when
@@ -265,84 +282,90 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     private static int optDepth;
     private static boolean optSaved;
 
-    private void hookMonoNotif(ClassLoader cl) {
-        final Class<?> cfg = XposedHelpers.findClass(MIUI_CONFIGS, cl);
+    private void hookMonoNotif(ClassLoader cl) throws Exception {
+        final Class<?> cfg = Reflect.findClass(MIUI_CONFIGS, cl);
+        final Class<?> notifUtil = Reflect.findClass(NOTIF_UTIL, cl);
+        final Class<?> notifWrapper = Reflect.findClass(NOTIF_WRAPPER, cl);
+        final Class<?> notifBinder = Reflect.findClass(NOTIF_BINDER, cl);
+        final Class<?> notifRow = Reflect.findClass(NOTIF_ROW, cl);
+        final Class<?> notifExpanded = Reflect.findClass(NOTIF_EXPANDED, cl);
 
-        XC_MethodHook forceInternational = new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam p) {
-                if (!monoNotif) return;
-                try {
-                    synchronized (INTL_LOCK) {
-                        if (intlDepth == 0) {
-                            intlSaved = XposedHelpers.getStaticBooleanField(cfg, "IS_INTERNATIONAL_BUILD");
-                            XposedHelpers.setStaticBooleanField(cfg, "IS_INTERNATIONAL_BUILD", true);
-                        }
-                        intlDepth++;
+        final XposedInterface.Hooker forceInternational = chain -> {
+            if (!monoNotif) return chain.proceed();
+            boolean entered = false;
+            try {
+                synchronized (INTL_LOCK) {
+                    if (intlDepth == 0) {
+                        intlSaved = Reflect.getStaticBooleanField(cfg, "IS_INTERNATIONAL_BUILD");
+                        Reflect.setStaticBooleanField(cfg, "IS_INTERNATIONAL_BUILD", true);
                     }
-                    p.setObjectExtra("ll_intl", Boolean.TRUE);
-                } catch (Throwable t) {
-                    XposedBridge.log("RoundBattery: force international failed: " + t);
+                    intlDepth++;
+                    entered = true;
                 }
+            } catch (Throwable t) {
+                logWarn("force international failed", t);
             }
-
-            @Override
-            protected void afterHookedMethod(MethodHookParam p) {
-                if (p.getObjectExtra("ll_intl") == null) return;
-                try {
-                    synchronized (INTL_LOCK) {
-                        if (--intlDepth == 0) {
-                            XposedHelpers.setStaticBooleanField(cfg, "IS_INTERNATIONAL_BUILD", intlSaved);
+            try {
+                return chain.proceed();
+            } finally {
+                if (entered) {
+                    try {
+                        synchronized (INTL_LOCK) {
+                            if (--intlDepth == 0) {
+                                Reflect.setStaticBooleanField(cfg, "IS_INTERNATIONAL_BUILD", intlSaved);
+                            }
                         }
+                    } catch (Throwable t) {
+                        logWarn("restore international failed", t);
                     }
-                } catch (Throwable t) {
-                    XposedBridge.log("RoundBattery: restore international failed: " + t);
                 }
             }
         };
 
         // Status bar icon: small (monochrome) icon instead of the app icon
-        XposedHelpers.findAndHookMethod(NOTIF_UTIL, cl, "getSmallIcon", Context.class,
-                android.service.notification.StatusBarNotification.class, int.class, boolean.class,
-                forceInternational);
-        XposedHelpers.findAndHookMethod(NOTIF_UTIL, cl, "shouldSubstituteSmallIcon",
-                NOTIF_EXPANDED, forceInternational);
-        XposedHelpers.findAndHookConstructor(NOTIF_WRAPPER, cl, Context.class, View.class,
-                NOTIF_ROW, forceInternational);
+        Method getSmallIcon = Reflect.findMethod(notifUtil, "getSmallIcon",
+                Context.class, StatusBarNotification.class, int.class, boolean.class);
+        hook(getSmallIcon).intercept(forceInternational);
+
+        Method shouldSub = Reflect.findMethod(notifUtil, "shouldSubstituteSmallIcon", notifExpanded);
+        hook(shouldSub).intercept(forceInternational);
+
+        Constructor<?> wrapperCtor = Reflect.findConstructor(notifWrapper,
+                Context.class, View.class, notifRow);
+        hook(wrapperCtor).intercept(forceInternational);
 
         // Notification row: skip the app icon handling that only runs with MIUI optimization on
-        XposedHelpers.findAndHookMethod(NOTIF_BINDER, cl, "handleAppIcon", RemoteViews.class,
-                Notification.class, Context.class, boolean.class, new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam p) {
-                if (!monoNotif) return;
-                try {
-                    Object sm = XposedHelpers.getObjectField(p.thisObject, "settingsManager");
-                    synchronized (OPT_LOCK) {
-                        if (optDepth == 0) {
-                            optSaved = XposedHelpers.getBooleanField(sm, "miuiOptimizationEnabled");
-                            XposedHelpers.setBooleanField(sm, "miuiOptimizationEnabled", false);
-                        }
-                        optDepth++;
+        Method handleAppIcon = Reflect.findMethod(notifBinder, "handleAppIcon",
+                RemoteViews.class, Notification.class, Context.class, boolean.class);
+        hook(handleAppIcon).intercept(chain -> {
+            if (!monoNotif) return chain.proceed();
+            Object sm = null;
+            try {
+                Object candidate = Reflect.getObjectField(chain.getThisObject(), "settingsManager");
+                synchronized (OPT_LOCK) {
+                    if (optDepth == 0) {
+                        optSaved = Reflect.getBooleanField(candidate, "miuiOptimizationEnabled");
+                        Reflect.setBooleanField(candidate, "miuiOptimizationEnabled", false);
                     }
-                    p.setObjectExtra("ll_sm", sm);
-                } catch (Throwable t) {
-                    XposedBridge.log("RoundBattery: force optimization off failed: " + t);
+                    optDepth++;
+                    sm = candidate;
                 }
+            } catch (Throwable t) {
+                logWarn("force optimization off failed", t);
             }
-
-            @Override
-            protected void afterHookedMethod(MethodHookParam p) {
-                Object sm = p.getObjectExtra("ll_sm");
-                if (sm == null) return;
-                try {
-                    synchronized (OPT_LOCK) {
-                        if (--optDepth == 0) {
-                            XposedHelpers.setBooleanField(sm, "miuiOptimizationEnabled", optSaved);
+            try {
+                return chain.proceed();
+            } finally {
+                if (sm != null) {
+                    try {
+                        synchronized (OPT_LOCK) {
+                            if (--optDepth == 0) {
+                                Reflect.setBooleanField(sm, "miuiOptimizationEnabled", optSaved);
+                            }
                         }
+                    } catch (Throwable t) {
+                        logWarn("restore optimization failed", t);
                     }
-                } catch (Throwable t) {
-                    XposedBridge.log("RoundBattery: restore optimization failed: " + t);
                 }
             }
         });
@@ -354,68 +377,68 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
      * changing the child order does nothing. Instead, after its own layout, re-place the three
      * views as: percent, charging bolt, icon (LTR only).
      */
-    private void hookMeter(ClassLoader cl) {
-        Class<?> meter = XposedHelpers.findClass(METER_VIEW, cl);
-        XposedHelpers.findAndHookMethod(meter, "onLayout",
-                boolean.class, int.class, int.class, int.class, int.class, new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam p) {
-                try {
-                    if (!percentLeft) return;
-                    ViewGroup m = (ViewGroup) p.thisObject;
-                    if (m.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL) return;
-                    Object pc = XposedHelpers.getObjectField(m, "mBatteryPercentContainer");
-                    Object ch = XposedHelpers.getObjectField(m, "mBatteryChargingView");
-                    Object dg = XposedHelpers.getObjectField(m, "mBatteryDigitalView");
-                    int x = m.getPaddingStart();
-                    for (Object o : new Object[]{pc, ch, dg}) {
-                        if (!(o instanceof View)) continue;
-                        View v = (View) o;
-                        if (v.getVisibility() == View.GONE) continue;
-                        int w = v.getMeasuredWidth();
-                        v.layout(x, v.getTop(), x + w, v.getBottom());
-                        x += w;
-                    }
-                } catch (Throwable t) {
-                    XposedBridge.log("RoundBattery: percent left layout failed: " + t);
+    private void hookMeter(ClassLoader cl) throws Exception {
+        Class<?> meter = Reflect.findClass(METER_VIEW, cl);
+        Method onLayout = Reflect.findMethod(meter, "onLayout",
+                boolean.class, int.class, int.class, int.class, int.class);
+        hook(onLayout).intercept(chain -> {
+            Object ret = chain.proceed();
+            try {
+                if (!percentLeft) return ret;
+                ViewGroup m = (ViewGroup) chain.getThisObject();
+                if (m.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL) return ret;
+                Object pc = Reflect.getObjectField(m, "mBatteryPercentContainer");
+                Object ch = Reflect.getObjectField(m, "mBatteryChargingView");
+                Object dg = Reflect.getObjectField(m, "mBatteryDigitalView");
+                int x = m.getPaddingStart();
+                for (Object o : new Object[]{pc, ch, dg}) {
+                    if (!(o instanceof View)) continue;
+                    View v = (View) o;
+                    if (v.getVisibility() == View.GONE) continue;
+                    int w = v.getMeasuredWidth();
+                    v.layout(x, v.getTop(), x + w, v.getBottom());
+                    x += w;
                 }
+            } catch (Throwable t) {
+                logWarn("percent left layout failed", t);
             }
+            return ret;
         });
     }
 
     /** Same state -> color order as the stock icon: charging, power save, performance, low, tint. */
-    private static int pickColor(View v, boolean hollow) {
-        if (XposedHelpers.getBooleanField(v, f(hollow, "Charging")))
-            return XposedHelpers.getIntField(v, f(hollow, "BatteryChargingColor"));
-        if (XposedHelpers.getBooleanField(v, f(hollow, "PowerSave")))
-            return XposedHelpers.getIntField(v, f(hollow, "BatteryPowerSaveColor"));
-        if (XposedHelpers.getBooleanField(v, f(hollow, "PerformanceMode")))
-            return XposedHelpers.getIntField(v, f(hollow, "BatteryPerformanceModeColor"));
-        if (XposedHelpers.getBooleanField(v, f(hollow, "Low")))
-            return XposedHelpers.getIntField(v, f(hollow, "BatteryLowColor"));
-        if (XposedHelpers.getBooleanField(v, f(hollow, "UseTint")))
-            return XposedHelpers.getIntField(v, f(hollow, "TintColor"));
-        float intensity = XposedHelpers.getFloatField(v, f(hollow, "DarkIntensity"));
+    private static int pickColor(View v, boolean hollow) throws Exception {
+        if (Reflect.getBooleanField(v, f(hollow, "Charging")))
+            return Reflect.getIntField(v, f(hollow, "BatteryChargingColor"));
+        if (Reflect.getBooleanField(v, f(hollow, "PowerSave")))
+            return Reflect.getIntField(v, f(hollow, "BatteryPowerSaveColor"));
+        if (Reflect.getBooleanField(v, f(hollow, "PerformanceMode")))
+            return Reflect.getIntField(v, f(hollow, "BatteryPerformanceModeColor"));
+        if (Reflect.getBooleanField(v, f(hollow, "Low")))
+            return Reflect.getIntField(v, f(hollow, "BatteryLowColor"));
+        if (Reflect.getBooleanField(v, f(hollow, "UseTint")))
+            return Reflect.getIntField(v, f(hollow, "TintColor"));
+        float intensity = Reflect.getFloatField(v, f(hollow, "DarkIntensity"));
         if (!hollow) {
             return intensity > 0.5f
-                    ? XposedHelpers.getIntField(v, "mDarkColor")
-                    : XposedHelpers.getIntField(v, "mLightColor");
+                    ? Reflect.getIntField(v, "mDarkColor")
+                    : Reflect.getIntField(v, "mLightColor");
         }
         return intensity > 0.5f ? 0xFF1A1A1A : 0xFFFFFFFF;
     }
 
     /** Rotation-lock icon right after the date in the control center header (shown only while rotation is locked). */
-    private void hookDateView(ClassLoader cl) {
-        Class<?> date = XposedHelpers.findClass(DATE_VIEW, cl);
-        XposedHelpers.findAndHookMethod(date, "onFinishInflate", new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam p) {
-                try {
-                    attachRotateIcon((TextView) p.thisObject);
-                } catch (Throwable t) {
-                    XposedBridge.log("RoundBattery: attachRotateIcon failed: " + t);
-                }
+    private void hookDateView(ClassLoader cl) throws Exception {
+        Class<?> date = Reflect.findClass(DATE_VIEW, cl);
+        Method onFinishInflate = Reflect.findMethod(date, "onFinishInflate");
+        hook(onFinishInflate).intercept(chain -> {
+            Object ret = chain.proceed();
+            try {
+                attachRotateIcon((TextView) chain.getThisObject());
+            } catch (Throwable t) {
+                logWarn("attachRotateIcon failed", t);
             }
+            return ret;
         });
     }
 
